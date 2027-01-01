@@ -7,6 +7,9 @@ import (
 
 // Account is the workspace of the API key, with its plan and limits.
 type Account struct {
+	User struct {
+		Role string `json:"role"`
+	} `json:"user"`
 	Workspace struct {
 		ID        string `json:"id"`
 		Name      string `json:"name"`
@@ -36,6 +39,24 @@ type Account struct {
 		Forwarding  bool `json:"forwarding"`
 		SSHKeys     bool `json:"sshKeys"`
 	} `json:"features"`
+}
+
+// SeesEverything is false for a user who has access to some connections only.
+func (a *Account) SeesEverything() bool { return a.User.Role != roleClientAdmin }
+
+// Owner is the account of the API key. It does not change while the provider
+// runs, so it is read once.
+func (c *Client) Owner(ctx context.Context) (*Account, error) {
+	c.accountLock.Lock()
+	defer c.accountLock.Unlock()
+	if c.account == nil {
+		account, err := c.GetAccount(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.account = account
+	}
+	return c.account, nil
 }
 
 // GetAccount reads the account of the API key.

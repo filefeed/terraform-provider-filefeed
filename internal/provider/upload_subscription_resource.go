@@ -54,7 +54,7 @@ func (r *uploadSubscriptionResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"connection_id": schema.StringAttribute{
 				Optional: true,
-				MarkdownDescription: "Id of the connection to watch. Without it, the webhook hears of uploads to every SFTP connection of the workspace. " +
+				MarkdownDescription: "Id of the connection to watch. Without it, the webhook hears of every connection of the workspace. " +
 					"A change makes a new subscription.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{stringvalidator.LengthAtLeast(1)},
@@ -70,14 +70,18 @@ func (r *uploadSubscriptionResource) Create(ctx context.Context, req resource.Cr
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if r.data.workspace(ctx, &resp.Diagnostics); resp.Diagnostics.HasError() {
+		return
+	}
 	subscription, err := r.data.client.CreateUploadSubscription(ctx, plan.WebhookID.ValueString(), plan.ConnectionID.ValueStringPointer())
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not subscribe the webhook to uploads", err)
+		addCreateError(&resp.Diagnostics, "Could not subscribe the webhook to uploads", err)
 		return
 	}
 	plan.ID = types.StringValue(subscription.ID)
 	plan.CreatedAt = types.StringValue(subscription.CreatedAt)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *uploadSubscriptionResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -88,21 +92,18 @@ func (r *uploadSubscriptionResource) Read(ctx context.Context, req resource.Read
 	}
 	subscription, err := r.data.client.GetUploadSubscription(ctx, state.ID.ValueString())
 	if err != nil {
-		if gone(ctx, r.data.client, client.FeatureUploadEvents, err, &resp.Diagnostics) {
+		if r.data.gone(ctx, req.Private, client.FeatureUploadEvents, err, &resp.Diagnostics) {
 			resp.State.RemoveResource(ctx)
 		} else if !resp.Diagnostics.HasError() {
 			addAPIError(&resp.Diagnostics, "Could not read the upload subscription", err)
 		}
 		return
 	}
-	if subscription == nil {
-		resp.State.RemoveResource(ctx)
-		return
-	}
 	state.WebhookID = types.StringValue(subscription.WebhookID)
 	state.ConnectionID = types.StringPointerValue(subscription.ConnectionID)
 	state.CreatedAt = types.StringValue(subscription.CreatedAt)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 // Update is never called: each attribute that a person sets makes a new one.
@@ -117,7 +118,7 @@ func (r *uploadSubscriptionResource) Delete(ctx context.Context, req resource.De
 		return
 	}
 	err := r.data.client.DeleteUploadSubscription(ctx, state.ID.ValueString())
-	if err != nil && !gone(ctx, r.data.client, client.FeatureUploadEvents, err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
+	if err != nil && !r.data.gone(ctx, req.Private, client.FeatureUploadEvents, err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
 		addAPIError(&resp.Diagnostics, "Could not delete the upload subscription", err)
 	}
 }

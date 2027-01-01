@@ -40,8 +40,7 @@ type providerModel struct {
 
 // providerData is what the resources and data sources get from Configure.
 type providerData struct {
-	client     *client.Client
-	production bool
+	client *client.Client
 }
 
 // New returns the constructor of the provider for one version.
@@ -109,7 +108,7 @@ func (p *filefeedProvider) Configure(ctx context.Context, req provider.Configure
 		resp.Diagnostics.AddError("The FileFeed provider cannot be configured", sentence(err.Error()))
 		return
 	}
-	data := &providerData{client: api, production: baseURL == client.DefaultBaseURL}
+	data := &providerData{client: api}
 	resp.ResourceData = data
 	resp.DataSourceData = data
 }

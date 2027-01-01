@@ -34,7 +34,7 @@ resource "filefeed_upload_subscription" "acme" {
 
 ### Optional
 
-- `connection_id` (String) Id of the connection to watch. Without it, the webhook hears of uploads to every SFTP connection of the workspace. A change makes a new subscription.
+- `connection_id` (String) Id of the connection to watch. Without it, the webhook hears of every connection of the workspace. A change makes a new subscription.
 
 ### Read-Only
 

@@ -65,6 +65,7 @@ output "invoices_link" {
 ### Read-Only
 
 - `created_at` (String) When it was created, as an RFC 3339 time.
+- `ends_at` (String) When the link ends. It is null for a link with no end.
 - `id` (String) Id of the link.
 - `status` (String) State of the link: `active`, `expired`, `exhausted` or `locked`.
 - `url` (String, Sensitive) Address of the link. Who has it can use the link, so it is marked as sensitive. It is stored in the state.

@@ -109,15 +109,19 @@ func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if r.data.workspace(ctx, &resp.Diagnostics); resp.Diagnostics.HasError() {
+		return
+	}
 	webhook, err := r.data.client.CreateWebhook(ctx, body)
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not create the webhook", err)
+		addCreateError(&resp.Diagnostics, "Could not create the webhook", err)
 		return
 	}
 	plan.ID = types.StringValue(webhook.ID)
 	plan.CreatedAt = types.StringValue(webhook.CreatedAt)
 	plan.SigningSecret = types.StringValue(webhook.Secret)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -127,12 +131,12 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 	webhook, err := r.data.client.GetWebhook(ctx, state.ID.ValueString())
-	if client.IsNotFound(err) {
-		resp.State.RemoveResource(ctx)
-		return
-	}
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not read the webhook", err)
+		if r.data.gone(ctx, req.Private, "", err, &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		} else if !resp.Diagnostics.HasError() {
+			addAPIError(&resp.Diagnostics, "Could not read the webhook", err)
+		}
 		return
 	}
 	// The secret is not in this answer. It does not change, so it is asked for
@@ -159,6 +163,7 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 		state.Headers = headers
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *webhookResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -182,7 +187,7 @@ func (r *webhookResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	err := r.data.client.DeleteWebhook(ctx, state.ID.ValueString())
-	if err != nil && !client.IsNotFound(err) {
+	if err != nil && !r.data.gone(ctx, req.Private, "", err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
 		addAPIError(&resp.Diagnostics, "Could not delete the webhook", err)
 	}
 }

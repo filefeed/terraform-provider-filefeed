@@ -4,7 +4,6 @@ import (
 	"context"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timetypes/timetypes"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -56,6 +55,7 @@ type shareLinkModel struct {
 	MaxFileSizeBytes  types.Int64       `tfsdk:"max_file_size_bytes"`
 	URL               types.String      `tfsdk:"url"`
 	Status            types.String      `tfsdk:"status"`
+	EndsAt            types.String      `tfsdk:"ends_at"`
 	CreatedAt         types.String      `tfsdk:"created_at"`
 }
 
@@ -102,7 +102,7 @@ func (r *shareLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				Optional:            true,
 				MarkdownDescription: "Text that the person sees on the page of the link, at most 200 characters.",
 				PlanModifiers:       replaceString,
-				Validators:          []validator.String{stringvalidator.UTF8LengthBetween(1, 200), noOuterSpaces()},
+				Validators:          []validator.String{stringvalidator.UTF8LengthBetween(1, 200), noOuterSpaces{}},
 			},
 			"password_wo": schema.StringAttribute{
 				Optional:  true,
@@ -121,18 +121,20 @@ func (r *shareLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			"expires_at": schema.StringAttribute{
 				CustomType: timetypes.RFC3339Type{},
 				Optional:   true,
-				Computed:   true,
 				MarkdownDescription: "When the link ends, as an RFC 3339 time at most 365 days ahead, for example `2027-06-30T00:00:00Z`. " +
 					"Without it, the link ends 30 days after it was made.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-					stringplanmodifier.RequiresReplaceIfConfigured(),
-				},
+				PlanModifiers: replaceString,
 			},
 			"never_expires": schema.BoolAttribute{
 				Optional:            true,
 				MarkdownDescription: "Set it to `true` for a link with no end. It cannot be used with `expires_at`.",
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(
+					// Not set and false mean the same, so to write it out is no reason for a new link.
+					func(_ context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
+						resp.RequiresReplace = req.StateValue.ValueBool() != req.PlanValue.ValueBool()
+					},
+					"A change makes a new link.", "A change makes a new link.",
+				)},
 			},
 			"max_uses": schema.Int64Attribute{
 				Optional:            true,
@@ -142,14 +144,11 @@ func (r *shareLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"max_file_size_bytes": schema.Int64Attribute{
 				Optional:            true,
-				Computed:            true,
 				MarkdownDescription: "Largest file that an `upload` link takes, in bytes. The default is 1 GiB and the most is 5 GiB.",
-				PlanModifiers: []planmodifier.Int64{
-					int64planmodifier.UseStateForUnknown(),
-					int64planmodifier.RequiresReplaceIfConfigured(),
-				},
-				Validators: []validator.Int64{int64validator.Between(1, maxLinkFileSize)},
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+				Validators:          []validator.Int64{int64validator.Between(1, maxLinkFileSize)},
 			},
+			"ends_at": idAttribute("When the link ends. It is null for a link with no end."),
 			"url": schema.StringAttribute{
 				Computed:            true,
 				Sensitive:           true,
@@ -174,11 +173,11 @@ func (r *shareLinkResource) ValidateConfig(ctx context.Context, req resource.Val
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if config.NeverExpires.ValueBool() && !config.ExpiresAt.IsNull() {
+	if config.NeverExpires.ValueBool() && !config.ExpiresAt.IsNull() && !config.ExpiresAt.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root("never_expires"), "The link has an end and no end",
 			"Set expires_at or never_expires = true, not both.")
 	}
-	if config.Type.ValueString() == linkShare && !config.MaxFileSizeBytes.IsNull() {
+	if config.Type.ValueString() == linkShare && !config.MaxFileSizeBytes.IsNull() && !config.MaxFileSizeBytes.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root("max_file_size_bytes"), "Only an upload link has a largest file",
 			"Leave max_file_size_bytes out for a link of the type share.")
 	}
@@ -199,26 +198,29 @@ func (r *shareLinkResource) Create(ctx context.Context, req resource.CreateReque
 		Name:         plan.Name.ValueStringPointer(),
 		Password:     password.ValueStringPointer(),
 		MaxUses:      plan.MaxUses.ValueInt64Pointer(),
-	}
-	if !plan.MaxFileSizeBytes.IsUnknown() {
-		body.MaxFileSizeBytes = plan.MaxFileSizeBytes.ValueInt64Pointer()
+
+		MaxFileSizeBytes: plan.MaxFileSizeBytes.ValueInt64Pointer(),
 	}
 	switch {
 	case plan.NeverExpires.ValueBool():
 		body.ExpiresAt = client.JSONValue(nil)
-	case !plan.ExpiresAt.IsNull() && !plan.ExpiresAt.IsUnknown():
+	case !plan.ExpiresAt.IsNull():
 		body.ExpiresAt = client.JSONValue(plan.ExpiresAt.ValueString())
 	}
 
+	if r.data.workspace(ctx, &resp.Diagnostics); resp.Diagnostics.HasError() {
+		return
+	}
 	link, err := r.data.client.CreateShareLink(ctx, body)
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not create the link", err)
+		addCreateError(&resp.Diagnostics, "Could not create the link", err)
 		return
 	}
 	plan.ID = types.StringValue(link.ID)
 	plan.URL = types.StringPointerValue(link.URL)
 	plan.setComputed(link)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *shareLinkResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -229,7 +231,7 @@ func (r *shareLinkResource) Read(ctx context.Context, req resource.ReadRequest, 
 	}
 	link, err := r.data.client.GetShareLink(ctx, state.ID.ValueString())
 	if err != nil {
-		if gone(ctx, r.data.client, client.FeatureShareLinks, err, &resp.Diagnostics) {
+		if r.data.gone(ctx, req.Private, client.FeatureShareLinks, err, &resp.Diagnostics) {
 			resp.State.RemoveResource(ctx)
 		} else if !resp.Diagnostics.HasError() {
 			addAPIError(&resp.Diagnostics, "Could not read the link", err)
@@ -243,11 +245,11 @@ func (r *shareLinkResource) Read(ctx context.Context, req resource.ReadRequest, 
 	}
 	state.setComputed(link)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
-// Update is never called: each attribute that a person sets makes a new link.
-// One case comes here: an attribute with a default of the server was taken out
-// of the configuration, and its value stays as it is.
+// Update changes nothing at the API: a link cannot be changed. It is called when
+// the configuration says the same in other words, as never_expires = false.
 func (r *shareLinkResource) Update(_ context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	resp.State.Raw = req.Plan.Raw
 }
@@ -259,7 +261,7 @@ func (r *shareLinkResource) Delete(ctx context.Context, req resource.DeleteReque
 		return
 	}
 	err := r.data.client.RevokeShareLink(ctx, state.ID.ValueString())
-	if err != nil && !gone(ctx, r.data.client, client.FeatureShareLinks, err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
+	if err != nil && !r.data.gone(ctx, req.Private, client.FeatureShareLinks, err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
 		addAPIError(&resp.Diagnostics, "Could not end the link", err)
 	}
 }
@@ -269,23 +271,8 @@ func (r *shareLinkResource) Delete(ctx context.Context, req resource.DeleteReque
 func (m *shareLinkModel) setComputed(link *client.ShareLink) {
 	m.Status = types.StringValue(link.Status)
 	m.CreatedAt = types.StringValue(link.CreatedAt)
-	m.MaxFileSizeBytes = types.Int64PointerValue(link.MaxFileSizeBytes)
+	m.EndsAt = types.StringPointerValue(link.ExpiresAt)
 	m.PasswordWO = types.StringNull()
-
-	// The API answers in UTC with milliseconds. Keep the form of the
-	// configuration when it is the same moment.
-	if link.ExpiresAt == nil {
-		m.ExpiresAt = timetypes.NewRFC3339Null()
-		return
-	}
-	if current, err := time.Parse(time.RFC3339, m.ExpiresAt.ValueString()); err == nil {
-		if answered, err := time.Parse(time.RFC3339, *link.ExpiresAt); err == nil && answered.Equal(current.Truncate(time.Millisecond)) {
-			return
-		}
-	}
-	if value, diags := timetypes.NewRFC3339Value(*link.ExpiresAt); !diags.HasError() {
-		m.ExpiresAt = value
-	}
 }
 
 func linkPath() validator.String {
@@ -293,8 +280,4 @@ func linkPath() validator.String {
 		regexp.MustCompile(`^$|^[^/\\]+(/[^/\\]+)*$`),
 		"must be a path such as reports/2027, with no slash at the start or the end and no backslash",
 	)
-}
-
-func noOuterSpaces() validator.String {
-	return stringvalidator.RegexMatches(regexp.MustCompile(`^\S(?s:.*\S)?$`), "must not start or end with a space")
 }

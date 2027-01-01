@@ -89,7 +89,7 @@ func (c *Client) DeleteWebhook(ctx context.Context, id string) error {
 }
 
 // UploadSubscription says that a webhook is called for uploads of one
-// connection, or of every SFTP connection when ConnectionID is nil.
+// connection, or of every connection when ConnectionID is nil.
 type UploadSubscription struct {
 	ID           string  `json:"id"`
 	WebhookID    string  `json:"webhookId"`
@@ -111,7 +111,8 @@ func (c *Client) CreateUploadSubscription(ctx context.Context, webhookID string,
 }
 
 // GetUploadSubscription finds a subscription in the list: the API has no route
-// for one. It answers nil when the list does not hold it.
+// for one. It answers as the other reads do, with a 404, when the list does not
+// hold it.
 func (c *Client) GetUploadSubscription(ctx context.Context, id string) (*UploadSubscription, error) {
 	var out []UploadSubscription
 	if err := c.do(ctx, http.MethodGet, "/storage-events/subscriptions", nil, &out); err != nil {
@@ -122,7 +123,8 @@ func (c *Client) GetUploadSubscription(ctx context.Context, id string) (*UploadS
 			return &out[i], nil
 		}
 	}
-	return nil, nil
+	return nil, &Error{Status: http.StatusNotFound, Method: http.MethodGet, Path: "/storage-events/subscriptions",
+		Message: "the workspace has no subscription " + id}
 }
 
 // DeleteUploadSubscription removes a subscription.

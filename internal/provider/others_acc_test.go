@@ -1,6 +1,9 @@
 package provider
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/filefeed/terraform-provider-filefeed/internal/client"
@@ -106,7 +110,7 @@ func TestAccShareLink(t *testing.T) {
 	connection := accName("links")
 	base := login(t, connection)
 	in60Days := time.Now().Add(60 * 24 * time.Hour).In(time.FixedZone("", 2*60*60)).Format(time.RFC3339)
-	var id, url string
+	var id, url, end string
 
 	config := func(upload string) string {
 		return b.config(base + fmt.Sprintf(`
@@ -134,10 +138,8 @@ resource "filefeed_share_link" "share" {
 					attribute(upload, "id", &id),
 					attribute(upload, "url", &url),
 					resource.TestCheckResourceAttr(upload, "status", "active"),
-					resource.TestCheckResourceAttrSet(upload, "expires_at"),
-					resource.TestCheckResourceAttr(upload, "max_file_size_bytes", "1073741824"),
-					resource.TestCheckNoResourceAttr(share, "expires_at"),
-					resource.TestCheckNoResourceAttr(share, "max_file_size_bytes"),
+					resource.TestCheckResourceAttrSet(upload, "ends_at"),
+					resource.TestCheckNoResourceAttr(share, "ends_at"),
 					resource.TestCheckResourceAttr(share, "path", ""),
 				),
 			},
@@ -162,9 +164,29 @@ resource "filefeed_share_link" "share" {
 				ConfigPlanChecks: action(upload, plancheck.ResourceActionCreate),
 			},
 			{
-				// Taking out an attribute with a default of the server keeps its value, and nothing breaks.
-				Config: config(fmt.Sprintf("  expires_at = %q\n  max_uses = 3\n  name = \"Send us files\"\n", in60Days)),
-				Check:  resource.TestCheckResourceAttr(upload, "max_file_size_bytes", "1000"),
+				// To write out what is so already makes no new link.
+				Config:           config(fmt.Sprintf("  expires_at = %q\n  max_uses = 3\n  max_file_size_bytes = 1000\n  name = \"Send us files\"\n  never_expires = false\n", in60Days)),
+				ConfigPlanChecks: action(upload, plancheck.ResourceActionUpdate),
+			},
+			{
+				// To take a limit out means the limit of FileFeed again, and that is another link.
+				Config:           config(fmt.Sprintf("  expires_at = %q\n  max_uses = 3\n  name = \"Send us files\"\n", in60Days)),
+				ConfigPlanChecks: action(upload, plancheck.ResourceActionDestroyBeforeCreate),
+				Check:            attribute(upload, "ends_at", &end),
+			},
+			{
+				Config:           config("  max_uses = 3\n  name = \"Send us files\"\n"),
+				ConfigPlanChecks: action(upload, plancheck.ResourceActionDestroyBeforeCreate),
+				Check: func(s *terraform.State) error {
+					var now string
+					if err := attribute(upload, "ends_at", &now)(s); err != nil {
+						return err
+					}
+					if now >= end {
+						return fmt.Errorf("the link ends at %s and not earlier than the one before, %s", now, end)
+					}
+					return nil
+				},
 			},
 		},
 	})
@@ -298,13 +320,14 @@ func TestAccForwardingRule_validation(t *testing.T) {
 	sftp := func(secrets string) string {
 		return "sftp = {\n host = \"h.example\"\n username = \"u\"\n credentials_wo_version = 1\n" + secrets + "\n }\n"
 	}
-	cases := map[string]struct{ body, want string }{
-		"no destination":      {"", "one (and only one)? ?of"},
-		"both destinations":   {s3 + sftp("password_wo = \"p\""), "one (and only one)? ?of"},
-		"no credentials":      {sftp(""), "needs one way to sign in"},
-		"password and key":    {sftp("password_wo = \"p\"\n private_key_wo = \"k\""), "needs one way to sign in"},
-		"passphrase, no key":  {sftp("password_wo = \"p\"\n passphrase_wo = \"k\""), "no key for this passphrase"},
-		"path starts with / ": {s3 + "path_prefix = \"/inbox\"\n", "must not start with a slash"},
+	cases := map[string]struct{ body, want, name string }{
+		"no destination":              {"", "one (and only one)? ?of", ""},
+		"both destinations":           {s3 + sftp("password_wo = \"p\""), "one (and only one)? ?of", ""},
+		"no credentials":              {sftp(""), "needs one way to sign in", ""},
+		"password and key":            {sftp("password_wo = \"p\"\n private_key_wo = \"k\""), "needs one way to sign in", ""},
+		"passphrase, no key":          {sftp("password_wo = \"p\"\n passphrase_wo = \"k\""), "no key for this passphrase", ""},
+		"path starts with / ":         {s3 + "path_prefix = \"/inbox\"\n", "must not start with a slash", ""},
+		"space that JavaScript trims": {s3 + "path_prefix = \"in\"\n", "A space at the start or the end", "rule\u00a0"},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -312,7 +335,7 @@ func TestAccForwardingRule_validation(t *testing.T) {
 				TerraformVersionChecks:   writeOnlyChecks(),
 				ProtoV6ProviderFactories: factories(),
 				Steps: []resource.TestStep{{
-					Config:      b.config("resource \"filefeed_forwarding_rule\" \"test\" {\n name = \"x\"\n connection_id = \"x\"\n " + test.body + "}\n"),
+					Config:      b.config("resource \"filefeed_forwarding_rule\" \"test\" {\n name = \"" + cmp.Or(test.name, "x") + "\"\n connection_id = \"x\"\n " + test.body + "}\n"),
 					PlanOnly:    true,
 					ExpectError: match("(?is)" + strings.ReplaceAll(test.want, " ", `\s*`)),
 				}},
@@ -471,6 +494,163 @@ func TestAccFeatureOff(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A 404 does not always mean that a resource is gone. Each resource must stay in
+// the state then, or it goes on working and nobody looks after it.
+func TestAccNotGone(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	// What the resources hang on is made outside of Terraform, so the error of a
+	// step can only come from the one resource in the configuration.
+	connection, err := b.api.CreateConnection(t.Context(), client.ConnectionCreate{Name: accName("kept"), PublicKeys: newKey(t, "").public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	webhook, err := b.api.CreateWebhook(t.Context(), client.WebhookBody{Name: accName("kept"), URL: "https://example.com", IsActive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(b.api.DeleteWebhook(context.Background(), webhook.ID), b.api.DeleteConnection(context.Background(), connection.ID)); err != nil {
+			t.Error(err)
+		}
+	})
+	resources := map[string]func() string{
+		"connection": func() string { return login(t, accName("kept")) },
+		"webhook": func() string {
+			return fmt.Sprintf("resource \"filefeed_webhook\" \"test\" {\n  name = %q\n  url = \"https://example.com\"\n}\n", accName("kept"))
+		},
+		"upload_subscription": func() string {
+			return fmt.Sprintf("resource \"filefeed_upload_subscription\" \"test\" {\n  webhook_id = %q\n}\n", webhook.ID)
+		},
+		"share_link": func() string {
+			return fmt.Sprintf("resource \"filefeed_share_link\" \"test\" {\n  connection_id = %q\n  type = \"share\"\n}\n", connection.ID)
+		},
+		"forwarding_rule": func() string { return rule(connection.ID, "kept") },
+	}
+	cases := map[string]struct{ url, key, want string }{
+		"key of another workspace": {b.url, b.otherKey, "belongs to another workspace"},
+		"key of a scoped user":     {b.url, b.scopedKey, "key of a workspace admin"},
+		"wrong address":            {b.url + "/v1", b.key, "Could not check whether the resource is gone"},
+	}
+	for kind, body := range resources {
+		// With the refresh it is the read that gets the 404, and without it the delete.
+		for _, refresh := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, refresh %v", kind, refresh), func(t *testing.T) {
+				body := body()
+				good := b.config(body)
+				steps := []resource.TestStep{{Config: good}}
+				for name, test := range cases {
+					if test.key == "" {
+						t.Logf("%s: not tested, it needs one more API key", name)
+						continue
+					}
+					steps = append(steps, resource.TestStep{
+						Config:      (&backend{url: test.url, key: test.key}).config(body),
+						Destroy:     !refresh,
+						ExpectError: match(strings.ReplaceAll(test.want, " ", `\s+`)),
+					})
+				}
+				steps = append(steps, resource.TestStep{Config: good,
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}})
+				resource.Test(t, resource.TestCase{
+					TerraformVersionChecks:   writeOnlyChecks(),
+					ProtoV6ProviderFactories: factories(),
+					AdditionalCLIOptions:     &resource.AdditionalCLIOptions{Plan: resource.PlanOptions{NoRefresh: !refresh}},
+					Steps:                    steps,
+				})
+			})
+		}
+	}
+}
+
+// rule is a forwarding rule to S3.
+func rule(connectionID, name string) string {
+	return fmt.Sprintf(`
+resource "filefeed_forwarding_rule" "test" {
+  name          = %q
+  connection_id = %q
+  s3 = {
+    bucket                       = "acme-lake"
+    region                       = "eu-central-1"
+    access_key_id                = "AKIA`+strings.Repeat("A", 16)+`"
+    secret_access_key_wo         = "s"
+    secret_access_key_wo_version = 1
+  }
+}
+`, name, connectionID)
+}
+
+// When the answer to a create is lost, the person must hear that the resource
+// may exist: a second run would make a second one.
+func TestAccLostAnswer(t *testing.T) {
+	t.Parallel()
+	b := needsStandin(t)
+	id := b.standin.AddConnection("lost answer", "SFTP", true)
+	cases := map[string]struct{ route, body string }{
+		"connections":   {"/connections", login(t, "lost")},
+		"webhooks":      {"/webhooks", "resource \"filefeed_webhook\" \"test\" {\n  name = \"lost\"\n  url = \"https://example.com\"\n}\n"},
+		"links":         {"/storage-links", fmt.Sprintf("resource \"filefeed_share_link\" \"test\" {\n  connection_id = %q\n  type = \"share\"\n}\n", id)},
+		"rules":         {"/storage-forwarding", rule(id, "lost")},
+		"subscriptions": {"/storage-events", fmt.Sprintf("resource \"filefeed_upload_subscription\" \"test\" {\n  webhook_id = %q\n}\n", addWebhook(t, b))},
+	}
+	for kind, test := range cases {
+		t.Run(kind, func(t *testing.T) {
+			before := b.standin.Count(kind)
+			b.standin.LoseAnswer("POST", test.route)
+			resource.Test(t, resource.TestCase{
+				TerraformVersionChecks:   writeOnlyChecks(),
+				ProtoV6ProviderFactories: factories(),
+				Steps:                    []resource.TestStep{{Config: b.config(test.body), ExpectError: match(`may\s+have\s+made\s+it\s+all\s+the\s+same`)}},
+			})
+			if got := b.standin.Count(kind); got != before+1 {
+				t.Errorf("got %d %s, want %d: the test wants the work done and the answer lost", got, kind, before+1)
+			}
+		})
+	}
+}
+
+func addWebhook(t *testing.T, b *backend) string {
+	t.Helper()
+	webhook, err := b.api.CreateWebhook(t.Context(), client.WebhookBody{Name: accName("hook"), URL: "https://example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return webhook.ID
+}
+
+// Inside a module the optional values are variables that may be null, and they
+// are not known while Terraform validates.
+func TestAccShareLink_variables(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	connection := accName("link variables")
+	config := b.config(login(t, connection) + `
+variable "nothing" {
+  type    = string
+  default = null
+}
+resource "filefeed_share_link" "size" {
+  connection_id       = filefeed_connection.test.id
+  type                = "share"
+  max_file_size_bytes = var.nothing
+}
+resource "filefeed_share_link" "end" {
+  connection_id = filefeed_connection.test.id
+  type          = "share"
+  never_expires = true
+  expires_at    = var.nothing
+}
+`)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(),
+		CheckDestroy:             b.destroyed(connection),
+		Steps: []resource.TestStep{{Config: config, Check: resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttrSet("filefeed_share_link.size", "ends_at"),
+			resource.TestCheckNoResourceAttr("filefeed_share_link.end", "ends_at"),
+		)}},
+	})
 }
 
 // Each resource that was deleted in the dashboard is made again.

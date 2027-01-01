@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,12 +30,18 @@ const (
 	maxRetryWait     = 60 * time.Second
 )
 
+// roleClientAdmin is the role of a user who sees only some connections.
+const roleClientAdmin = "client_admin"
+
 // Client calls the FileFeed API with the API key of one user.
 type Client struct {
 	baseURL   string
 	apiKey    string
 	userAgent string
 	http      *http.Client
+
+	accountLock sync.Mutex
+	account     *Account
 
 	// retryBase is the first wait between two attempts. Tests make it short.
 	retryBase time.Duration
@@ -104,11 +111,29 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s %s answered %d: %s", e.Method, e.Path, e.Status, text)
 }
 
+// MayHaveWorked is true when a request that creates something failed in a way that
+// does not say whether the API did the work: no answer came, or a server error.
+// A gateway error with a message is the API itself, and it says what happened.
+func MayHaveWorked(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		return true
+	}
+	own := apiErr.Message != "" && (apiErr.Status == http.StatusBadGateway || apiErr.Status == http.StatusServiceUnavailable)
+	return apiErr.Status >= http.StatusInternalServerError && !own
+}
+
 // IsNotFound is true when the API answered 404.
 func IsNotFound(err error) bool {
 	var apiErr *Error
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
 }
+
+// IsProduction is true for the production API.
+func (c *Client) IsProduction() bool { return c.baseURL == DefaultBaseURL }
 
 // do sends one request and decodes the answer into out, when out is not nil.
 //

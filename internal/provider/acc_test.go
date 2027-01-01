@@ -32,13 +32,19 @@ const (
 	envAccBaseURL = "FILEFEED_ACC_BASE_URL"
 	envAccAPIKey  = "FILEFEED_ACC_API_KEY"
 	envAccSFTP    = "FILEFEED_ACC_SFTP_ADDRESS"
+
+	// Keys of an admin of another workspace, and of a client_admin of the first
+	// one who may see no connection. Without them their test is skipped.
+	envAccOtherAPIKey  = "FILEFEED_ACC_OTHER_API_KEY"
+	envAccScopedAPIKey = "FILEFEED_ACC_SCOPED_API_KEY"
 )
 
 // backend is where one test runs. The field standin is nil on a real backend.
 type backend struct {
-	url, key string
-	standin  *standin.Server
-	api      *client.Client
+	url, key            string
+	otherKey, scopedKey string
+	standin             *standin.Server
+	api                 *client.Client
 }
 
 func newBackend(t *testing.T) *backend {
@@ -50,10 +56,12 @@ func newBackend(t *testing.T) *backend {
 			t.Fatalf("%s must be a backend on this machine: these tests create and delete", envAccBaseURL)
 		}
 		b.url, b.key = base, os.Getenv(envAccAPIKey)
+		b.otherKey, b.scopedKey = os.Getenv(envAccOtherAPIKey), os.Getenv(envAccScopedAPIKey)
 	} else {
 		b.standin = standin.New()
 		t.Cleanup(b.standin.Close)
 		b.url, b.key = b.standin.URL, standin.APIKey
+		b.otherKey, b.scopedKey = standin.OtherAPIKey, standin.ScopedAPIKey
 	}
 	api, err := client.New(b.url, b.key, "acceptance-test")
 	if err != nil {

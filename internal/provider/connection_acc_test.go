@@ -8,6 +8,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/filefeed/terraform-provider-filefeed/internal/client"
 )
 
 const connectionName = "filefeed_connection.test"
@@ -318,5 +320,38 @@ resource "filefeed_connection" "again" {
 `, name, key)),
 			ExpectError: match(`already\s+exists`),
 		}},
+	})
+}
+
+// A login that was made with a password keeps it after an import. The plan cannot
+// show that, so the docs say how to end it, and this is that way.
+func TestAccConnection_importedPassword(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	name, key := accName("imported"), newKey(t, "")
+	made, err := b.api.CreateConnection(t.Context(), client.ConnectionCreate{Name: name, Password: "old-Password-1", PublicKeys: key.public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := func(password string) string {
+		return b.config(fmt.Sprintf("resource \"filefeed_connection\" \"test\" {\n  name = %q\n  ssh_public_keys = [%q]\n%s}\n", name, key.public, password))
+	}
+	resource.Test(t, resource.TestCase{
+		TerraformVersionChecks:   writeOnlyChecks(),
+		ProtoV6ProviderFactories: factories(),
+		CheckDestroy:             b.destroyed(name),
+		Steps: []resource.TestStep{
+			{
+				Config:        config("") + fmt.Sprintf("import {\n  to = filefeed_connection.test\n  id = %q\n}\n", made.ID),
+				PostApplyFunc: func() { signIn(t, *made.Username, ssh.Password("old-Password-1"), true) },
+			},
+			{
+				Config: config("  password_wo = \"nobody-Has-This-1\"\n  password_wo_version = 1\n"),
+				PostApplyFunc: func() {
+					signIn(t, *made.Username, ssh.Password("old-Password-1"), false)
+					signIn(t, *made.Username, ssh.PublicKeys(key.signer), true)
+				},
+			},
+		},
 	})
 }

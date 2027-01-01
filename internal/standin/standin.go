@@ -18,8 +18,16 @@ import (
 	"time"
 )
 
-// APIKey is the only key the stand-in accepts.
-const APIKey = "stand-in-key"
+// The keys that the stand-in accepts.
+const (
+	// APIKey is the key of an admin of the workspace that holds everything.
+	APIKey = "stand-in-key"
+	// OtherAPIKey is the key of an admin of another workspace, which is empty.
+	OtherAPIKey = "stand-in-other-workspace-key"
+	// ScopedAPIKey is the key of a user of the first workspace who may see some
+	// connections only, and none of the ones in the stand-in.
+	ScopedAPIKey = "stand-in-scoped-key"
+)
 
 // Request is one call that the stand-in got.
 type Request struct {
@@ -56,6 +64,8 @@ type failure struct {
 	status             int
 	header             map[string]string
 	body               string
+	// after is true when the API does the work before the answer is lost.
+	after bool
 }
 
 // New starts a stand-in. Close it after use.
@@ -91,7 +101,15 @@ func (s *Server) Requests(method, pathPrefix string) []Request {
 func (s *Server) Fail(method, pathPrefix string, status int, header map[string]string, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failures = append(s.failures, failure{method, pathPrefix, status, header, body})
+	s.failures = append(s.failures, failure{method, pathPrefix, status, header, body, false})
+}
+
+// LoseAnswer makes the next matching call do its work and then answer as a
+// gateway that did not wait long enough.
+func (s *Server) LoseAnswer(method, pathPrefix string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures = append(s.failures, failure{method, pathPrefix, http.StatusGatewayTimeout, nil, "", true})
 }
 
 // SetFeature switches a feature of the workspace, as storage-links.
@@ -184,6 +202,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	for i, f := range s.failures {
 		if f.method == r.Method && strings.HasPrefix(r.URL.Path, f.pathPrefix) {
 			s.failures = slices.Delete(s.failures, i, i+1)
+			if f.after {
+				_, _, _ = s.route(r, body)
+			}
 			for name, value := range f.header {
 				w.Header()[name] = []string{value}
 			}
@@ -211,7 +232,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) route(r *http.Request, body map[string]any) (int, any, *httpError) {
-	if r.Header.Get("x-api-key") != APIKey {
+	key := r.Header.Get("x-api-key")
+	if key != APIKey && key != OtherAPIKey && key != ScopedAPIKey {
 		return 0, nil, &httpError{401, "Invalid API key", ""}
 	}
 	if r.Header.Get("FileFeed-Version") != "2026-05-25" {
@@ -220,9 +242,22 @@ func (s *Server) route(r *http.Request, body map[string]any) (int, any, *httpErr
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	notFound := &httpError{404, "Cannot " + r.Method + " " + r.URL.Path, ""}
 
+	if key != APIKey && parts[0] != "account" && parts[len(parts)-1] != "enabled" {
+		if r.Method == http.MethodGet && (len(parts) == 1 || key == OtherAPIKey && parts[len(parts)-1] == "subscriptions") {
+			return 200, []any{}, nil
+		}
+		// A scoped user gets 404 where some of the objects can be theirs, and 403
+		// where none can.
+		reads := parts[0] == "connections" && r.Method == http.MethodGet
+		if key == ScopedAPIKey && !reads && parts[0] != "storage-links" {
+			return 0, nil, &httpError{403, "Your role is not permitted to perform this action.", ""}
+		}
+		return 0, nil, &httpError{404, "Not found", ""}
+	}
+
 	switch parts[0] {
 	case "account":
-		return s.account()
+		return s.account(key)
 	case "connections":
 		return s.connectionRoute(r.Method, parts[1:], body)
 	case "webhooks":
@@ -246,9 +281,17 @@ func (s *Server) route(r *http.Request, body map[string]any) (int, any, *httpErr
 	return 0, nil, notFound
 }
 
-func (s *Server) account() (int, any, *httpError) {
+func (s *Server) account(key string) (int, any, *httpError) {
+	role, workspace := "admin", map[string]any{"id": "ws-1", "name": "Acme", "subdomain": "acme"}
+	switch key {
+	case OtherAPIKey:
+		workspace = map[string]any{"id": "ws-2", "name": "Other", "subdomain": "other"}
+	case ScopedAPIKey:
+		role = "client_admin"
+	}
 	return 200, map[string]any{
-		"workspace": map[string]any{"id": "ws-1", "name": "Acme", "subdomain": "acme"},
+		"user":      map[string]any{"role": role},
+		"workspace": workspace,
 		"plan": map[string]any{"name": "Team", "status": "active", "limits": map[string]any{
 			"connections": 5, "storageBytes": 53687091200, "pipelines": 10, "schemas": 3, "webhooks": nil, "monthlyRuns": 100}},
 		"usage":          map[string]any{"connections": len(s.connections), "webhooks": len(s.webhooks)},

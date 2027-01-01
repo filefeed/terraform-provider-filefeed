@@ -64,7 +64,9 @@ func (r *connectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 		MarkdownDescription: "A hosted SFTP login with its own private folder. Your client signs in with `username` at `host` and `port`, " +
 			"with an SSH key, a password, or both.\n\n" +
 			"FileFeed makes the user name from the name of the connection and the name of the workspace. It stays the same when you rename the connection.\n\n" +
-			"To import a login that was made in the dashboard you need its id. The data source `filefeed_connection` finds it by the name.\n\n" +
+			"To import a login that was made in the dashboard you need its id. The data source `filefeed_connection` finds it by the name. " +
+			"FileFeed does not say whether a login has a password. So a password that was set in the dashboard goes on working after an import, " +
+			"also when your configuration has SSH keys only. To end it, set `password_wo` once to a random value that nobody has.\n\n" +
 			"~> **Deleting this resource ends the login at once.** Its share links, forwarding rules and upload subscriptions end with it. " +
 			"Download the files you still need before you delete it, and set `prevent_destroy` for a login that a client uses.",
 		Attributes: map[string]schema.Attribute{
@@ -156,6 +158,9 @@ func (r *connectionResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
+	if r.data.workspace(ctx, &resp.Diagnostics); resp.Diagnostics.HasError() {
+		return
+	}
 	connection, err := r.data.client.CreateConnection(ctx, client.ConnectionCreate{
 		Name:        plan.Name.ValueString(),
 		Password:    password.ValueString(),
@@ -163,11 +168,12 @@ func (r *connectionResource) Create(ctx context.Context, req resource.CreateRequ
 		IPAllowlist: allowlist,
 	})
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not create the connection", err)
+		addCreateError(&resp.Diagnostics, "Could not create the connection", err)
 		return
 	}
 	plan.setComputed(connection)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *connectionResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -178,12 +184,12 @@ func (r *connectionResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	connection, err := r.data.client.GetConnection(ctx, state.ID.ValueString())
-	if client.IsNotFound(err) {
-		resp.State.RemoveResource(ctx)
-		return
-	}
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not read the connection", err)
+		if r.data.gone(ctx, req.Private, "", err, &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		} else if !resp.Diagnostics.HasError() {
+			addAPIError(&resp.Diagnostics, "Could not read the connection", err)
+		}
 		return
 	}
 	if !connection.IsHostedSFTP() {
@@ -200,6 +206,7 @@ func (r *connectionResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	state.IPAllowlist = ipAllowlistSet(ctx, connection, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *connectionResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -260,13 +267,16 @@ func (r *connectionResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	err := r.data.client.DeleteConnection(ctx, state.ID.ValueString())
-	if err != nil && !client.IsNotFound(err) {
+	if err != nil && !r.data.gone(ctx, req.Private, "", err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
 		addAPIError(&resp.Diagnostics, "Could not delete the connection", err)
 	}
 }
 
 func (r *connectionResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resp.Diagnostics.AddWarning("A password of this login stays in force",
+		"FileFeed does not say whether a login has a password, so the plan cannot show one. If the login was made with a password "+
+			"and only its SSH keys may sign in from now on, set password_wo once to a random value that nobody has, with password_wo_version = 1.")
 }
 
 // setComputed fills in what only the server knows.

@@ -89,7 +89,7 @@ func (r *forwardingRuleResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"name": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Name of the rule, at most 100 characters.",
-				Validators:          []validator.String{stringvalidator.UTF8LengthBetween(1, 100), noOuterSpaces()},
+				Validators:          []validator.String{stringvalidator.UTF8LengthBetween(1, 100), noOuterSpaces{}},
 			},
 			"connection_id": schema.StringAttribute{
 				Required:            true,
@@ -225,14 +225,18 @@ func (r *forwardingRuleResource) Create(ctx context.Context, req resource.Create
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if r.data.workspace(ctx, &resp.Diagnostics); resp.Diagnostics.HasError() {
+		return
+	}
 	rule, err := r.data.client.CreateForwardingRule(ctx, body)
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Could not create the forwarding rule", err)
+		addCreateError(&resp.Diagnostics, "Could not create the forwarding rule", err)
 		return
 	}
 	plan.ID = types.StringValue(rule.ID)
 	plan.CreatedAt = types.StringValue(rule.CreatedAt)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *forwardingRuleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -243,7 +247,7 @@ func (r *forwardingRuleResource) Read(ctx context.Context, req resource.ReadRequ
 	}
 	rule, err := r.data.client.GetForwardingRule(ctx, state.ID.ValueString())
 	if err != nil {
-		if gone(ctx, r.data.client, client.FeatureForwarding, err, &resp.Diagnostics) {
+		if r.data.gone(ctx, req.Private, client.FeatureForwarding, err, &resp.Diagnostics) {
 			resp.State.RemoveResource(ctx)
 		} else if !resp.Diagnostics.HasError() {
 			addAPIError(&resp.Diagnostics, "Could not read the forwarding rule", err)
@@ -255,6 +259,7 @@ func (r *forwardingRuleResource) Read(ctx context.Context, req resource.ReadRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
 
 func (r *forwardingRuleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -282,7 +287,7 @@ func (r *forwardingRuleResource) Delete(ctx context.Context, req resource.Delete
 		return
 	}
 	err := r.data.client.DeleteForwardingRule(ctx, state.ID.ValueString())
-	if err != nil && !gone(ctx, r.data.client, client.FeatureForwarding, err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
+	if err != nil && !r.data.gone(ctx, req.Private, client.FeatureForwarding, err, &resp.Diagnostics) && !resp.Diagnostics.HasError() {
 		addAPIError(&resp.Diagnostics, "Could not delete the forwarding rule", err)
 	}
 }

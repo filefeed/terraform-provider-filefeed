@@ -189,3 +189,60 @@ func TestStringList(t *testing.T) {
 		t.Error("a text that is no list must be an error: to read it as empty would say that every address is allowed")
 	}
 }
+
+func TestIsProduction(t *testing.T) {
+	cases := map[string]bool{client.DefaultBaseURL: true, client.DefaultBaseURL + "/": true, client.DefaultBaseURL + "/v1": false, "http://localhost:8080": false}
+	for url, want := range cases {
+		if got := newClient(t, url).IsProduction(); got != want {
+			t.Errorf("%s: got %v, want %v", url, got, want)
+		}
+	}
+}
+
+func TestMayHaveWorked(t *testing.T) {
+	s := standin.New()
+	defer s.Close()
+	c := newClient(t, s.URL)
+	cases := map[string]struct {
+		status int
+		body   string
+		want   bool
+	}{
+		"a refusal":                {400, `{"message":"no"}`, false},
+		"not signed in":            {401, `{"message":"no"}`, false},
+		"a server error":           {500, `{"message":"Internal server error"}`, true},
+		"a gateway":                {502, `<html>`, true},
+		"a gateway timeout":        {504, ``, true},
+		"the API names the reason": {502, `{"message":"Could not make the SFTP login"}`, false},
+	}
+	for name, test := range cases {
+		s.Fail(http.MethodPost, "/webhooks", test.status, nil, test.body)
+		_, err := c.CreateWebhook(t.Context(), client.WebhookBody{Name: "abc", URL: "https://example.com"})
+		if got := client.MayHaveWorked(err); err == nil || got != test.want {
+			t.Errorf("%s: got %v for %v, want %v", name, got, err, test.want)
+		}
+	}
+	s.Close()
+	_, err := c.CreateWebhook(t.Context(), client.WebhookBody{Name: "abc", URL: "https://example.com"})
+	if !client.MayHaveWorked(err) || client.MayHaveWorked(nil) {
+		t.Errorf("no answer does not say whether it worked, got %v", err)
+	}
+}
+
+func TestOwnerIsReadOnce(t *testing.T) {
+	s := standin.New()
+	defer s.Close()
+	c := newClient(t, s.URL)
+	s.Fail(http.MethodGet, "/account", 500, nil, "")
+	if _, err := c.Owner(t.Context()); err == nil {
+		t.Error("the first answer was an error")
+	}
+	for range 3 {
+		if owner, err := c.Owner(t.Context()); err != nil || owner.Workspace.ID != "ws-1" || !owner.SeesEverything() {
+			t.Errorf("got %v %v", owner, err)
+		}
+	}
+	if calls := len(s.Requests(http.MethodGet, "/account")); calls != 2 {
+		t.Errorf("got %d calls, want the one that failed and one more", calls)
+	}
+}

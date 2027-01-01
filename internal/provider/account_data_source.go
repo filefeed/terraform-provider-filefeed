@@ -140,7 +140,7 @@ func (d *accountDataSource) Read(ctx context.Context, _ datasource.ReadRequest, 
 			SSHKeys:      types.BoolValue(account.Features.SSHKeys),
 		},
 	}
-	if d.data.production {
+	if d.data.client.IsProduction() {
 		model.SFTPHost = types.StringValue(productionSFTPHost)
 		model.SFTPPort = types.Int64Value(productionSFTPPort)
 	}
