@@ -1,0 +1,10 @@
+/dist/
+/terraform-provider-filefeed
+*.test
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.env*
+.claude/
+.DS_Store

@@ -1,0 +1,44 @@
+---
+page_title: "FileFeed Provider"
+description: |-
+  Keep the SFTP logins of your clients in code. FileFeed is hosted SFTP: each connection is one login with its own private folder.
+---
+
+# FileFeed Provider
+
+{{ .Description | trimspace }}
+
+With this provider you can:
+
+- make an SFTP login for a client, with SSH keys, a password and an IP allow list: `filefeed_connection`
+- have a webhook called when a file arrives: `filefeed_webhook` and `filefeed_upload_subscription`
+- give a person with no login a link to send or get files: `filefeed_share_link`
+- copy each new file to your own S3 bucket or SFTP server: `filefeed_forwarding_rule`
+
+It works with Terraform and with OpenTofu.
+
+## Example
+
+{{ tffile "examples/provider/provider.tf" }}
+
+## API key
+
+1. Make an account at [filefeed.io](https://www.filefeed.io). One login is free, with no card.
+2. In the dashboard open My Account, then Security Settings, and click Reveal API Key.
+3. Give it to the provider: `export FILEFEED_API_KEY=...`
+
+The key belongs to one user, and the provider works in the workspace of that user. Use the key of an admin.
+
+## Secrets
+
+Attributes that end in `_wo` are write-only. Terraform sends them to FileFeed and does not store them in the plan or in the state. They need Terraform 1.11 or OpenTofu 1.11, or later. Everything else works with Terraform 1.5 or OpenTofu 1.6, or later.
+
+Terraform cannot see that a write-only value changed. So each one has a number next to it, as `password_wo_version`. Raise the number to send the new value.
+
+Three values are stored in the state, because your configuration may need them: the `signing_secret` and the `headers` of a webhook, and the `url` of a share link. Keep the state in a place where only the right people can read it.
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Help
+
+Questions and problems: [github.com/filefeed/terraform-provider-filefeed/issues](https://github.com/filefeed/terraform-provider-filefeed/issues), or support@filefeed.io. Do not put an API key in an issue.
