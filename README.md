@@ -41,7 +41,7 @@ Start with [docs/index.md](docs/index.md): where the API key is, and how secrets
 
 ## Check a release
 
-Each release has a file `SHA256SUMS` and its signature. Terraform and OpenTofu check them when they install the provider. The public key is [signing-key.asc](signing-key.asc).
+Each release has a file `SHA256SUMS` and its signature, `SHA256SUMS.sig`. Terraform checks both when it installs the provider from the registry. To check them yourself, take the public key [signing-key.asc](signing-key.asc).
 
 ## Work on it
 

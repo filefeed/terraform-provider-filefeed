@@ -653,6 +653,31 @@ resource "filefeed_share_link" "end" {
 	})
 }
 
+// A value that is known only during the apply can turn out to be true, so the
+// plan must say that the link is replaced.
+func TestAccShareLink_unknownEnd(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	connection := accName("unknown end")
+	base := login(t, connection)
+	const name = "filefeed_share_link.test"
+	link := func(end string) string {
+		return b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" + end + "}\n")
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(),
+		CheckDestroy:             b.destroyed(connection),
+		Steps: []resource.TestStep{
+			{Config: link("")},
+			{
+				Config:           link("  never_expires = terraform_data.end.output\n") + "resource \"terraform_data\" \"end\" {\n  input = true\n}\n",
+				ConfigPlanChecks: action(name, plancheck.ResourceActionDestroyBeforeCreate),
+				Check:            resource.TestCheckNoResourceAttr(name, "ends_at"),
+			},
+		},
+	})
+}
+
 // Each resource that was deleted in the dashboard is made again.
 func TestAccGone(t *testing.T) {
 	t.Parallel()

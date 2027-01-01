@@ -116,7 +116,7 @@ func (d *providerData) gone(ctx context.Context, private privateState, feature c
 	if raw != nil && json.Unmarshal(raw, &workspace) == nil && workspace != account.Workspace.ID {
 		diags.AddError("This API key belongs to another workspace",
 			fmt.Sprintf("The resource was made in the workspace %s, and the API key is of the workspace %s (%s). "+
-				"Use a key of the first one. To leave the resource as it is and forget it, take it out of the state with a removed block.",
+				"Use a key of the first one. To leave the resource as it is and forget it, take it out of the state with a removed block. OpenTofu needs -refresh=false for that.",
 				workspace, account.Workspace.ID, account.Workspace.Name))
 		return false
 	}

@@ -66,7 +66,7 @@ func (r *connectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"FileFeed makes the user name from the name of the connection and the name of the workspace. It stays the same when you rename the connection.\n\n" +
 			"To import a login that was made in the dashboard you need its id. The data source `filefeed_connection` finds it by the name. " +
 			"FileFeed does not say whether a login has a password. So a password that was set in the dashboard goes on working after an import, " +
-			"also when your configuration has SSH keys only. To end it, set `password_wo` once to a random value that nobody has.\n\n" +
+			"also when your configuration has SSH keys only. To end it, set `password_wo` to a random value that nobody has, and keep `password_wo` and `password_wo_version` in the configuration.\n\n" +
 			"~> **Deleting this resource ends the login at once.** Its share links, forwarding rules and upload subscriptions end with it. " +
 			"Download the files you still need before you delete it, and set `prevent_destroy` for a login that a client uses.",
 		Attributes: map[string]schema.Attribute{
@@ -276,7 +276,7 @@ func (r *connectionResource) ImportState(ctx context.Context, req resource.Impor
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 	resp.Diagnostics.AddWarning("A password of this login stays in force",
 		"FileFeed does not say whether a login has a password, so the plan cannot show one. If the login was made with a password "+
-			"and only its SSH keys may sign in from now on, set password_wo once to a random value that nobody has, with password_wo_version = 1.")
+			"and only its SSH keys may sign in from now on, set password_wo to a random value that nobody has, with password_wo_version = 1, and keep both in the configuration.")
 }
 
 // setComputed fills in what only the server knows.

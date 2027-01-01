@@ -130,8 +130,9 @@ func (r *shareLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				MarkdownDescription: "Set it to `true` for a link with no end. It cannot be used with `expires_at`.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(
 					// Not set and false mean the same, so to write it out is no reason for a new link.
+					// A value that is not known yet can turn out to be true.
 					func(_ context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
-						resp.RequiresReplace = req.StateValue.ValueBool() != req.PlanValue.ValueBool()
+						resp.RequiresReplace = req.PlanValue.IsUnknown() || req.StateValue.ValueBool() != req.PlanValue.ValueBool()
 					},
 					"A change makes a new link.", "A change makes a new link.",
 				)},

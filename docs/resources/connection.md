@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   A hosted SFTP login with its own private folder. Your client signs in with username at host and port, with an SSH key, a password, or both.
   FileFeed makes the user name from the name of the connection and the name of the workspace. It stays the same when you rename the connection.
-  To import a login that was made in the dashboard you need its id. The data source filefeed_connection finds it by the name. FileFeed does not say whether a login has a password. So a password that was set in the dashboard goes on working after an import, also when your configuration has SSH keys only. To end it, set password_wo once to a random value that nobody has.
+  To import a login that was made in the dashboard you need its id. The data source filefeed_connection finds it by the name. FileFeed does not say whether a login has a password. So a password that was set in the dashboard goes on working after an import, also when your configuration has SSH keys only. To end it, set password_wo to a random value that nobody has, and keep password_wo and password_wo_version in the configuration.
   ~> Deleting this resource ends the login at once. Its share links, forwarding rules and upload subscriptions end with it. Download the files you still need before you delete it, and set prevent_destroy for a login that a client uses.
 ---
 
@@ -15,7 +15,7 @@ A hosted SFTP login with its own private folder. Your client signs in with `user
 
 FileFeed makes the user name from the name of the connection and the name of the workspace. It stays the same when you rename the connection.
 
-To import a login that was made in the dashboard you need its id. The data source `filefeed_connection` finds it by the name. FileFeed does not say whether a login has a password. So a password that was set in the dashboard goes on working after an import, also when your configuration has SSH keys only. To end it, set `password_wo` once to a random value that nobody has.
+To import a login that was made in the dashboard you need its id. The data source `filefeed_connection` finds it by the name. FileFeed does not say whether a login has a password. So a password that was set in the dashboard goes on working after an import, also when your configuration has SSH keys only. To end it, set `password_wo` to a random value that nobody has, and keep `password_wo` and `password_wo_version` in the configuration.
 
 ~> **Deleting this resource ends the login at once.** Its share links, forwarding rules and upload subscriptions end with it. Download the files you still need before you delete it, and set `prevent_destroy` for a login that a client uses.
 
