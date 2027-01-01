@@ -1,0 +1,16 @@
+version: "2"
+linters:
+  enable:
+    - errorlint
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    gosec:
+      # G101 takes the names of our environment variables for passwords.
+      excludes: [G101]
+formatters:
+  enable:
+    - gofmt
