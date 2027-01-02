@@ -50,6 +50,28 @@ func (c *Client) CreateShareLink(ctx context.Context, body ShareLinkCreate) (*Sh
 	return &out, nil
 }
 
+// ShareLinkUpdate is the body that changes a link. A nil field is left out and
+// does not change, and a JSON null clears it: no end, no password, no limit.
+type ShareLinkUpdate struct {
+	ExpiresAt *json.RawMessage `json:"expiresAt,omitempty"`
+	Password  *json.RawMessage `json:"password,omitempty"`
+	MaxUses   *json.RawMessage `json:"maxUses,omitempty"`
+}
+
+// UpdateShareLink changes a link. Its address stays the same, and the answer
+// does not hold it. The API refuses a body with no field.
+func (c *Client) UpdateShareLink(ctx context.Context, id string, body ShareLinkUpdate) (*ShareLink, error) {
+	path, err := pathWithID("/storage-links", id)
+	if err != nil {
+		return nil, err
+	}
+	var out ShareLink
+	if err := c.do(ctx, http.MethodPatch, path, body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // GetShareLink reads one link. A revoked link is still found.
 func (c *Client) GetShareLink(ctx context.Context, id string) (*ShareLink, error) {
 	path, err := pathWithID("/storage-links", id)

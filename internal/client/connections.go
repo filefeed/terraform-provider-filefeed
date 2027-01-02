@@ -72,7 +72,7 @@ type ConnectionUpdate struct {
 func JSONValue(value any) *json.RawMessage {
 	raw, err := json.Marshal(value)
 	if err != nil {
-		// Only strings, lists of strings and nil come here.
+		// Only strings, numbers, lists of strings and nil come here.
 		panic(err)
 	}
 	message := json.RawMessage(raw)

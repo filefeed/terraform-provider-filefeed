@@ -3,8 +3,12 @@ package provider
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -164,7 +168,7 @@ resource "filefeed_share_link" "share" {
 				ConfigPlanChecks: action(upload, plancheck.ResourceActionCreate),
 			},
 			{
-				// To write out what is so already makes no new link.
+				// To write out what is so already sends nothing to the API.
 				Config:           config(fmt.Sprintf("  expires_at = %q\n  max_uses = 3\n  max_file_size_bytes = 1000\n  name = \"Send us files\"\n  never_expires = false\n", in60Days)),
 				ConfigPlanChecks: action(upload, plancheck.ResourceActionUpdate),
 			},
@@ -172,22 +176,260 @@ resource "filefeed_share_link" "share" {
 				// To take a limit out means the limit of FileFeed again, and that is another link.
 				Config:           config(fmt.Sprintf("  expires_at = %q\n  max_uses = 3\n  name = \"Send us files\"\n", in60Days)),
 				ConfigPlanChecks: action(upload, plancheck.ResourceActionDestroyBeforeCreate),
-				Check:            attribute(upload, "ends_at", &end),
+				Check:            resource.ComposeAggregateTestCheckFunc(attribute(upload, "ends_at", &end), attribute(upload, "url", &url)),
 			},
 			{
+				// Without an end of its own the link ends 30 days from now, and it is the same link.
 				Config:           config("  max_uses = 3\n  name = \"Send us files\"\n"),
-				ConfigPlanChecks: action(upload, plancheck.ResourceActionDestroyBeforeCreate),
+				ConfigPlanChecks: action(upload, plancheck.ResourceActionUpdate),
 				Check: func(s *terraform.State) error {
 					var now string
 					if err := attribute(upload, "ends_at", &now)(s); err != nil {
 						return err
 					}
 					if now >= end {
-						return fmt.Errorf("the link ends at %s and not earlier than the one before, %s", now, end)
+						return fmt.Errorf("the link ends at %s and not earlier than before, at %s", now, end)
 					}
-					return nil
+					return resource.TestCheckResourceAttrPtr(upload, "url", &url)(s)
 				},
 			},
+		},
+	})
+}
+
+// Each change below keeps the address of the link.
+func TestAccShareLink_inPlace(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	connection := accName("link in place")
+	base := login(t, connection)
+	const name = "filefeed_share_link.test"
+	in := func(days int) string {
+		return time.Now().Add(time.Duration(days) * 24 * time.Hour).UTC().Format(time.RFC3339)
+	}
+	in10, in20 := in(10), in(20)
+	var id, url string
+
+	step := func(body string, want plancheck.ResourceActionType, ends, maxUses string) resource.TestStep {
+		return resource.TestStep{
+			Config: b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" + body + "}\n"),
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply:             []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, want)},
+				PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+			},
+			Check: func(s *terraform.State) error {
+				if want != plancheck.ResourceActionCreate {
+					if err := errors.Join(resource.TestCheckResourceAttrPtr(name, "id", &id)(s), resource.TestCheckResourceAttrPtr(name, "url", &url)(s)); err != nil {
+						return err
+					}
+				}
+				if err := errors.Join(attribute(name, "id", &id)(s), attribute(name, "url", &url)(s)); err != nil {
+					return err
+				}
+				return errors.Join(b.linkIs(id, ends, maxUses), b.opens(url, "", ends))
+			},
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(),
+		CheckDestroy:             b.destroyed(connection),
+		Steps: []resource.TestStep{
+			step(fmt.Sprintf("  expires_at = %q\n", in10), plancheck.ResourceActionCreate, in10, ""),
+			step(fmt.Sprintf("  expires_at = %q\n", in20), plancheck.ResourceActionUpdate, in20, ""),
+			step(fmt.Sprintf("  expires_at = %q\n  max_uses = 5\n", in20), plancheck.ResourceActionUpdate, in20, "5"),
+			step(fmt.Sprintf("  expires_at = %q\n  max_uses = 4\n", in10), plancheck.ResourceActionUpdate, in10, "4"),
+			step("  never_expires = true\n", plancheck.ResourceActionUpdate, "", ""),
+			step(fmt.Sprintf("  expires_at = %q\n", in20), plancheck.ResourceActionUpdate, in20, ""),
+			// With no end written, it is 30 days from the change.
+			step("", plancheck.ResourceActionUpdate, in(30), ""),
+			step("  never_expires = true\n", plancheck.ResourceActionUpdate, "", ""),
+			step("  never_expires = false\n", plancheck.ResourceActionUpdate, in(30), ""),
+		},
+	})
+	if b.standin != nil {
+		if made := len(b.standin.Requests("POST", "/storage-links")); made != 1 {
+			t.Errorf("%d links were made, want 1", made)
+		}
+	}
+}
+
+// linkIs checks at the API when a link ends, to ten minutes, and its use limit.
+// An empty text stands for none.
+func (b *backend) linkIs(id, ends, maxUses string) error {
+	link, err := b.api.GetShareLink(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	if got := client.JSONValue(link.MaxUses); string(*got) != cmp.Or(maxUses, "null") {
+		return fmt.Errorf("the link allows %s uses, want %q", *got, maxUses)
+	}
+	return near(link.ExpiresAt, ends)
+}
+
+// near compares the end that the API gave with the one that a test wants.
+func near(got *string, want string) error {
+	if got == nil || want == "" {
+		if got != nil || want != "" {
+			return fmt.Errorf("the link ends at %s, want %q", *client.JSONValue(got), want)
+		}
+		return nil
+	}
+	end, errEnd := time.Parse(time.RFC3339, *got)
+	wanted, errWanted := time.Parse(time.RFC3339, want)
+	if err := errors.Join(errEnd, errWanted); err != nil {
+		return err
+	}
+	if end.Sub(wanted).Abs() > 10*time.Minute {
+		return fmt.Errorf("the link ends at %s, want %s", *got, want)
+	}
+	return nil
+}
+
+// A person who changes the link in the dashboard sees it in the next plan, and
+// the apply sets what the configuration says. Nothing written about the end means
+// that it is not for Terraform to keep.
+func TestAccShareLink_drift(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	connection := accName("link drift")
+	base := login(t, connection)
+	const name = "filefeed_share_link.test"
+	in := func(days int) string {
+		return time.Now().Add(time.Duration(days) * 24 * time.Hour).UTC().Format(time.RFC3339)
+	}
+	in10, in20 := in(10), in(20)
+	var id string
+
+	// change is what the other person sends before the step. When the configuration
+	// says something about the end, the plan must name the end that they set.
+	step := func(change client.ShareLinkUpdate, body string, want plancheck.ResourceActionType, ends, maxUses string) resource.TestStep {
+		checks := action(name, want)
+		if change.ExpiresAt != nil && body != "" {
+			checks.PreApply = append(checks.PreApply, endBefore{name, *change.ExpiresAt})
+		}
+		return resource.TestStep{
+			PreConfig: func() {
+				if change == (client.ShareLinkUpdate{}) {
+					return
+				}
+				if _, err := b.api.UpdateShareLink(t.Context(), id, change); err != nil {
+					t.Fatal(err)
+				}
+			},
+			Config:           b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" + body + "}\n"),
+			ConfigPlanChecks: checks,
+			Check: func(s *terraform.State) error {
+				if err := attribute(name, "id", &id)(s); err != nil {
+					return err
+				}
+				return b.linkIs(id, ends, maxUses)
+			},
+		}
+	}
+	end := func(value any) client.ShareLinkUpdate {
+		return client.ShareLinkUpdate{ExpiresAt: client.JSONValue(value)}
+	}
+	limit := func(value any) client.ShareLinkUpdate {
+		return client.ShareLinkUpdate{MaxUses: client.JSONValue(value)}
+	}
+	const none, create, update = plancheck.ResourceActionNoop, plancheck.ResourceActionCreate, plancheck.ResourceActionUpdate
+	written := fmt.Sprintf("  expires_at = %q\n  max_uses = 5\n", in10)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(),
+		CheckDestroy:             b.destroyed(connection),
+		Steps: []resource.TestStep{
+			step(client.ShareLinkUpdate{}, "", create, in(30), ""),
+			step(limit(7), "", update, in(30), ""),
+			step(end(in20), "", none, in20, ""),
+			step(end(nil), "", none, "", ""),
+			step(client.ShareLinkUpdate{}, "  never_expires = false\n", update, in(30), ""),
+			step(end(nil), "  never_expires = false\n", update, in(30), ""),
+			step(client.ShareLinkUpdate{}, written, update, in10, "5"),
+			step(end(in20), written, update, in10, "5"),
+			step(end(nil), written, update, in10, "5"),
+			step(limit(9), written, update, in10, "5"),
+			step(limit(nil), written, update, in10, "5"),
+			step(client.ShareLinkUpdate{}, "  never_expires = true\n", update, "", ""),
+			step(end(in20), "  never_expires = true\n", update, "", ""),
+			step(end(in20), fmt.Sprintf("  expires_at = %q\n", in20), update, in20, ""),
+		},
+	})
+}
+
+// endBefore checks that a plan changes a link from this end, in the attributes
+// that a person writes. The end is a time or null, as it was sent to the API.
+type endBefore struct {
+	name string
+	end  json.RawMessage
+}
+
+func (c endBefore) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	var want string
+	if err := json.Unmarshal(c.end, &want); err != nil {
+		resp.Error = err
+		return
+	}
+	for _, change := range req.Plan.ResourceChanges {
+		if change.Address != c.name {
+			continue
+		}
+		before, _ := change.Change.Before.(map[string]any)
+		got, _ := before["expires_at"].(string)
+		if never, _ := before["never_expires"].(bool); never != (want == "") || got != want && !sameTime(got, want) {
+			resp.Error = fmt.Errorf("the plan starts from expires_at %q and never_expires %v, want the end %q", got, never, want)
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("%s is not in the plan", c.name)
+}
+
+// A link that has expired, is used up or is locked works again after a change, with the
+// address that the person has. What did not change is not sent: the API refuses
+// an end that has passed.
+func TestAccShareLink_reopen(t *testing.T) {
+	t.Parallel()
+	b := needsStandin(t)
+	base := login(t, "reopen")
+	const name = "filefeed_share_link.test"
+	past, later := "2020-01-01T00:00:00Z", time.Now().Add(20*24*time.Hour).UTC().Format(time.RFC3339)
+	soon := time.Now().Add(10 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	var url string
+	edit := func(field string, value any) func() {
+		return func() { b.standin.Edit("links", func(_ string, link map[string]any) { link[field] = value }) }
+	}
+	step := func(before func(), status string, lines ...string) resource.TestStep {
+		return resource.TestStep{
+			PreConfig: before,
+			Config: b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" +
+				strings.Join(lines, "\n") + "\n}\n"),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(name, "status", status),
+				func(s *terraform.State) error {
+					if url != "" {
+						return resource.TestCheckResourceAttrPtr(name, "url", &url)(s)
+					}
+					return attribute(name, "url", &url)(s)
+				},
+			),
+		}
+	}
+	at := func(end string) string { return fmt.Sprintf("expires_at = %q", end) }
+	resource.Test(t, resource.TestCase{
+		TerraformVersionChecks:   writeOnlyChecks(),
+		ProtoV6ProviderFactories: factories(),
+		Steps: []resource.TestStep{
+			step(nil, "active", at(soon), "max_uses = 3"),
+			step(edit("useCount", 3), "exhausted", at(soon), "max_uses = 3"),
+			step(nil, "active", at(soon), "max_uses = 4"),
+			{
+				Config:      b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" + at(soon) + "\nmax_uses = 2\n}\n"),
+				ExpectError: match(`can\s+not\s+be\s+below\s+the\s+3\s+uses`),
+			},
+			step(edit("status", "locked"), "locked", at(soon), "max_uses = 4"),
+			step(nil, "active", at(soon), "max_uses = 4", "password_wo = \"link-Password-1\"", "password_wo_version = 1"),
+			step(edit("expiresAt", past), "expired", at(past), "max_uses = 4", "password_wo = \"link-Password-1\"", "password_wo_version = 1"),
+			step(nil, "expired", at(past), "max_uses = 9", "password_wo = \"link-Password-1\"", "password_wo_version = 1"),
+			step(nil, "active", at(later), "max_uses = 9", "password_wo = \"link-Password-1\"", "password_wo_version = 1"),
 		},
 	})
 }
@@ -197,26 +439,83 @@ func TestAccShareLink_password(t *testing.T) {
 	b := newBackend(t)
 	connection := accName("link password")
 	base := login(t, connection)
-	const secret = "link-Password-1"
-	config := func(version int) string {
-		return b.config(base + fmt.Sprintf("resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n  password_wo = %q\n  password_wo_version = %d\n}\n", secret, version))
+	const name, first, second = "filefeed_share_link.test", "link-Password-1", "link-Password-2"
+	var url string
+	config := func(password string) string {
+		return b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" + password + "}\n")
+	}
+	written := func(password string, version int) string {
+		return config(fmt.Sprintf("  password_wo = %q\n  password_wo_version = %d\n", password, version))
+	}
+	// opens checks that the link kept its address and which password it takes now.
+	opens := func(password string) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			if err := resource.TestCheckResourceAttrPtr(name, "url", &url)(s); err != nil {
+				return err
+			}
+			return b.opens(url, password, time.Now().Add(30*24*time.Hour).Format(time.RFC3339))
+		}
 	}
 	resource.Test(t, resource.TestCase{
 		TerraformVersionChecks:   writeOnlyChecks(),
 		ProtoV6ProviderFactories: factories(),
 		CheckDestroy:             b.destroyed(connection),
 		Steps: []resource.TestStep{
-			{Config: config(1), Check: notInState(secret)},
-			{Config: config(2), ConfigPlanChecks: action("filefeed_share_link.test", plancheck.ResourceActionDestroyBeforeCreate)},
+			{Config: written(first, 1), Check: resource.ComposeTestCheckFunc(notInState(first), attribute(name, "url", &url), opens(first))},
+			{Config: written(second, 1), ConfigPlanChecks: action(name, plancheck.ResourceActionNoop), Check: opens(first)},
+			{Config: written(second, 2), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: resource.ComposeTestCheckFunc(notInState(second), opens(second))},
+			{Config: config(""), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: opens("")},
+			{Config: written(first, 3), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: opens(first)},
 		},
 	})
 	if b.standin != nil {
-		for _, call := range b.standin.Requests("POST", "/storage-links") {
-			if call.Body["password"] != secret {
-				t.Error("the password of the link was not sent")
+		sent := []any{}
+		for _, call := range append(b.standin.Requests("POST", "/storage-links"), b.standin.Requests("PATCH", "/storage-links")...) {
+			if len(call.Body) != 1 && call.Method == "PATCH" {
+				t.Errorf("a change of the password sent more than that: %v", slices.Collect(maps.Keys(call.Body)))
 			}
+			sent = append(sent, call.Body["password"])
+		}
+		if want := []any{first, second, nil, first}; !slices.Equal(sent, want) {
+			t.Errorf("got the passwords %v, want %v", sent, want)
 		}
 	}
+}
+
+// opens looks at the page of a link as the person who has the address does: when
+// it ends, and that it takes one password only. An empty password means that the
+// link has none. The stand-in has no pages, so there it checks nothing.
+func (b *backend) opens(url, password, ends string) error {
+	if b.standin != nil {
+		return nil
+	}
+	page := b.url + "/public/links/" + url[strings.LastIndex(url, "/")+1:]
+	var link struct {
+		RequiresPassword bool    `json:"requiresPassword"`
+		ExpiresAt        *string `json:"expiresAt"`
+	}
+	answer, err := http.Get(page) //nolint:gosec // newBackend takes an address on this machine only
+	if err != nil {
+		return err
+	}
+	defer func() { _ = answer.Body.Close() }()
+	if err := json.NewDecoder(answer.Body).Decode(&link); err != nil {
+		return err
+	}
+	if answer.StatusCode != http.StatusOK || link.RequiresPassword != (password != "") {
+		return fmt.Errorf("the page of the link answered %d, and a password is needed: %v", answer.StatusCode, link.RequiresPassword)
+	}
+	for _, try := range []string{"link-Password-1", "link-Password-2"} {
+		list, err := http.Post(page+"/list", "application/json", strings.NewReader(fmt.Sprintf(`{"password":%q}`, try))) //nolint:gosec // as above
+		if err != nil {
+			return err
+		}
+		_ = list.Body.Close()
+		if let, want := list.StatusCode < 300, password == "" || password == try; let != want {
+			return fmt.Errorf("the link answered %d to the password %q, and its password is %q", list.StatusCode, try, password)
+		}
+	}
+	return near(link.ExpiresAt, ends)
 }
 
 func TestAccShareLink_validation(t *testing.T) {
@@ -654,7 +953,7 @@ resource "filefeed_share_link" "end" {
 }
 
 // A value that is known only during the apply can turn out to be true, so the
-// plan must say that the link is replaced.
+// plan must not promise the end that the link has now.
 func TestAccShareLink_unknownEnd(t *testing.T) {
 	t.Parallel()
 	b := newBackend(t)
@@ -671,11 +970,22 @@ func TestAccShareLink_unknownEnd(t *testing.T) {
 			{Config: link("")},
 			{
 				Config:           link("  never_expires = terraform_data.end.output\n") + "resource \"terraform_data\" \"end\" {\n  input = true\n}\n",
-				ConfigPlanChecks: action(name, plancheck.ResourceActionDestroyBeforeCreate),
+				ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate),
+				Check:            resource.TestCheckNoResourceAttr(name, "ends_at"),
+			},
+			{
+				// It turns out to be what it was, so there is nothing to send.
+				Config:           link("  never_expires = terraform_data.again.output\n") + "resource \"terraform_data\" \"again\" {\n  input = true\n}\n",
+				ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate),
 				Check:            resource.TestCheckNoResourceAttr(name, "ends_at"),
 			},
 		},
 	})
+	if b.standin != nil {
+		if sent := len(b.standin.Requests("PATCH", "/storage-links")); sent != 1 {
+			t.Errorf("%d changes were sent, want 1", sent)
+		}
+	}
 }
 
 // Each resource that was deleted in the dashboard is made again.
