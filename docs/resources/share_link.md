@@ -4,7 +4,8 @@ page_title: "filefeed_share_link Resource - FileFeed"
 subcategory: ""
 description: |-
   A link for a person with no SFTP login: to download a file or a folder, or to upload files into a folder.
-  A link cannot be changed. A change of any attribute ends the link and makes a new one with a new url. A link that has expired stays in the state with the status expired.
+  The end, the use limit and the password of a link can change, and its url stays the same. A change of any other attribute ends the link and makes a new one with a new url.
+  A link that has expired stays in the state with the status expired. A later expires_at opens it again. For a new url with nothing else changed, run terraform apply -replace=filefeed_share_link.NAME.
   FileFeed shows the address of a link once, when it is made. So a link that exists cannot be imported.
 ---
 
@@ -12,7 +13,9 @@ description: |-
 
 A link for a person with no SFTP login: to download a file or a folder, or to upload files into a folder.
 
-A link cannot be changed. A change of any attribute ends the link and makes a new one with a new `url`. A link that has expired stays in the state with the `status` `expired`.
+The end, the use limit and the password of a link can change, and its `url` stays the same. A change of any other attribute ends the link and makes a new one with a new `url`.
+
+A link that has expired stays in the state with the `status` `expired`. A later `expires_at` opens it again. For a new `url` with nothing else changed, run `terraform apply -replace=filefeed_share_link.NAME`.
 
 FileFeed shows the address of a link once, when it is made. So a link that exists cannot be imported.
 
@@ -53,13 +56,13 @@ output "invoices_link" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `expires_at` (String) When the link ends, as an RFC 3339 time at most 365 days ahead, for example `2027-06-30T00:00:00Z`. Without it, the link ends 30 days after it was made.
+- `expires_at` (String) When the link ends, as an RFC 3339 time at most 365 days ahead, for example `2027-06-30T00:00:00Z`. Without it, a new link ends after 30 days. When you take it out, the link ends 30 days after that change.
 - `max_file_size_bytes` (Number) Largest file that an `upload` link takes, in bytes. The default is 1 GiB and the most is 5 GiB.
-- `max_uses` (Number) How many downloads or uploads the link allows. Without it there is no limit.
+- `max_uses` (Number) How many downloads or uploads the link allows, counted from when it was made. It cannot be lower than the uses so far. Without it there is no limit.
 - `name` (String) Text that the person sees on the page of the link, at most 200 characters.
-- `never_expires` (Boolean) Set it to `true` for a link with no end. It cannot be used with `expires_at`.
+- `never_expires` (Boolean) Set it to `true` for a link with no end. It cannot be used with `expires_at`. When you take it out, the link ends 30 days after that change.
 - `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Password of the link, 8 to 72 bytes. It is write-only: it is sent to FileFeed and never stored in the plan or in the state. Needs Terraform 1.11 or OpenTofu 1.11, or later. Set `password_wo_version` with it.
-- `password_wo_version` (Number) Number of the password. Raise it to use a new `password_wo`. That makes a new link.
+- `password_wo_version` (Number) Number of the password. Raise it to use a new `password_wo`, which also opens a link that is `locked`. When you take both out, the link has no password any more. A password that was set in the dashboard does not show here.
 - `path` (String) File or folder in the connection, with no slash at the start or the end, for example `reports/2027`. The default is the whole folder of the connection. For `share` it must exist. For `upload` the folder is made when it is missing.
 
 ### Read-Only

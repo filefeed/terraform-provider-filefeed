@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // The keys that the stand-in accepts.
@@ -449,23 +451,16 @@ func (s *Server) linkRoute(method string, parts []string, body map[string]any) (
 			return 0, nil, &httpError{404, "Connection not found", ""}
 		}
 		id := s.id()
-		link := map[string]any{"id": id, "createdAt": now(), "status": "active", "url": nil, "maxFileSizeBytes": nil}
+		password, _ := body["password"].(string)
+		link := map[string]any{"id": id, "createdAt": now(), "status": "active", "url": nil, "maxFileSizeBytes": nil,
+			"useCount": 0, "hasPassword": password != ""}
 		copyFields(link, body, "connectionId", "type", "path", "name", "maxUses", "maxFileSizeBytes")
 		if link["type"] == "UPLOAD" && link["maxFileSizeBytes"] == nil {
 			link["maxFileSizeBytes"] = 1 << 30
 		}
-		expires, sent := body["expiresAt"]
-		switch {
-		case !sent:
-			link["expiresAt"] = time.Now().UTC().Add(30 * 24 * time.Hour).Format("2006-01-02T15:04:05.000Z")
-		case expires == nil:
-			link["expiresAt"] = nil
-		default:
-			moment, err := time.Parse(time.RFC3339, expires.(string))
-			if err != nil || moment.Before(time.Now()) {
-				return 0, nil, &httpError{400, "expiresAt must be in the future", ""}
-			}
-			link["expiresAt"] = moment.UTC().Format("2006-01-02T15:04:05.000Z")
+		link["expiresAt"] = time.Now().UTC().Add(30 * 24 * time.Hour).Format(timeFormat)
+		if problem := applyEnd(link, body); problem != nil {
+			return 0, nil, problem
 		}
 		s.links[id] = link
 		answer := map[string]any{}
@@ -478,14 +473,110 @@ func (s *Server) linkRoute(method string, parts []string, body map[string]any) (
 	if len(parts) != 1 || s.links[parts[0]] == nil {
 		return 0, nil, &httpError{404, "Link not found", ""}
 	}
+	link := s.links[parts[0]]
 	switch method {
 	case http.MethodGet:
-		return 200, s.links[parts[0]], nil
+		return 200, withStatus(link), nil
+	case http.MethodPatch:
+		if problem := changeLink(link, body); problem != nil {
+			return 0, nil, problem
+		}
+		return 200, withStatus(link), nil
 	case http.MethodDelete:
-		s.links[parts[0]]["status"] = "revoked"
+		link["status"] = "revoked"
 		return 204, nil, nil
 	}
 	return 0, nil, &httpError{404, "Not Found", ""}
+}
+
+// changeLink changes a link as the API does. A field that is left out stays, and
+// null clears it. Nothing is written when one of the fields is refused.
+func changeLink(link, body map[string]any) *httpError {
+	for name := range body {
+		if name != "expiresAt" && name != "password" && name != "maxUses" {
+			return &httpError{400, []string{"property " + name + " should not exist"}, ""}
+		}
+	}
+	if link["status"] == "revoked" {
+		return &httpError{409, "This link is revoked and can not be changed. Create a new one", ""}
+	}
+	password, sendsPassword := body["password"]
+	if text, isText := password.(string); isText && utf8.RuneCountInString(text) < 8 {
+		return &httpError{400, []string{"password must be longer than or equal to 8 characters"}, ""}
+	}
+	limit, sendsLimit := body["maxUses"]
+	if limit != nil && number(limit) < number(link["useCount"]) {
+		return &httpError{400, fmt.Sprintf("maxUses can not be below the %v uses this link already has", link["useCount"]), ""}
+	}
+	if len(body) == 0 {
+		return &httpError{400, "Send at least one of expiresAt, password and maxUses", ""}
+	}
+	if problem := applyEnd(link, body); problem != nil {
+		return problem
+	}
+	if sendsLimit {
+		link["maxUses"] = limit
+	}
+	if sendsPassword {
+		link["hasPassword"] = password != nil
+		if link["status"] == "locked" {
+			link["status"] = "active"
+		}
+	}
+	return nil
+}
+
+func applyEnd(link, body map[string]any) *httpError {
+	value, sent := body["expiresAt"]
+	if !sent {
+		return nil
+	}
+	text, isText := value.(string)
+	if !isText {
+		link["expiresAt"] = nil
+		return nil
+	}
+	end, err := time.Parse(time.RFC3339, text)
+	switch {
+	case err != nil:
+		return &httpError{400, []string{"expiresAt must be a valid ISO 8601 date string"}, ""}
+	case !end.After(time.Now()):
+		return &httpError{400, "expiresAt must be in the future", ""}
+	case end.After(time.Now().Add(365 * 24 * time.Hour)):
+		return &httpError{400, "expiresAt can be at most 365 days ahead", ""}
+	}
+	link["expiresAt"] = end.UTC().Format(timeFormat)
+	return nil
+}
+
+// withStatus is a link as the API answers it. The status follows from the end and
+// the uses, except for a link that was ended or locked.
+func withStatus(link map[string]any) map[string]any {
+	out := maps.Clone(link)
+	if out["status"] == "revoked" {
+		return out
+	}
+	if text, _ := out["expiresAt"].(string); text != "" {
+		if end, err := time.Parse(time.RFC3339, text); err == nil && !end.After(time.Now()) {
+			out["status"] = "expired"
+			return out
+		}
+	}
+	if out["status"] != "locked" && out["maxUses"] != nil && number(out["useCount"]) >= number(out["maxUses"]) {
+		out["status"] = "exhausted"
+	}
+	return out
+}
+
+// number reads a number from a JSON body or from the code of a test.
+func number(value any) float64 {
+	switch value := value.(type) {
+	case int:
+		return float64(value)
+	case float64:
+		return value
+	}
+	return 0
 }
 
 func (s *Server) ruleRoute(method string, parts []string, body map[string]any) (int, any, *httpError) {
@@ -569,7 +660,10 @@ func (s *Server) nameTaken(store map[string]map[string]any, name, except string)
 	return false
 }
 
-func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
+// timeFormat is how the API writes a time.
+const timeFormat = "2006-01-02T15:04:05.000Z"
+
+func now() string { return time.Now().UTC().Format(timeFormat) }
 
 func slug(name string) string {
 	return strings.ToLower(strings.ReplaceAll(name, " ", "-")) + "-acme"
