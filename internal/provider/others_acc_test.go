@@ -450,6 +450,34 @@ func TestAccShareLink_ignoreChanges(t *testing.T) {
 	}
 }
 
+// With ignore_changes on expires_at the plan keeps the old end next to a new
+// never_expires = true. The link then gets no end, and the next plan is empty.
+func TestAccShareLink_ignoredEnd(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	connection := accName("link ignored end")
+	base := login(t, connection)
+	const name = "filefeed_share_link.test"
+	config := func(end string) string {
+		return b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n  " + end +
+			"\n  lifecycle {\n    ignore_changes = [expires_at]\n  }\n}\n")
+	}
+	var id string
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(),
+		CheckDestroy:             b.destroyed(connection),
+		Steps: []resource.TestStep{
+			{Config: config(fmt.Sprintf("expires_at = %q", time.Now().Add(10*24*time.Hour).UTC().Format(time.RFC3339))), Check: attribute(name, "id", &id)},
+			{
+				Config:           config("never_expires = true"),
+				ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate),
+				Check:            func(*terraform.State) error { return b.linkIs(id, "", "") },
+			},
+			{Config: config("never_expires = true"), ConfigPlanChecks: action(name, plancheck.ResourceActionNoop)},
+		},
+	})
+}
+
 // A link that has expired, is used up or is locked works again after a change, with the
 // address that the person has. What did not change is not sent: the API refuses
 // an end that has passed.

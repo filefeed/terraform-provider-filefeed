@@ -196,9 +196,12 @@ func (r *shareLinkResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// ValidateConfig cannot see this: ignore_changes keeps a value of the state
-	// that the configuration does not have.
-	if plan.NeverExpires.ValueBool() && !plan.ExpiresAt.IsNull() && !plan.ExpiresAt.IsUnknown() {
+	// ignore_changes can keep never_expires = true of the state next to a new end,
+	// and that end would never be set. ValidateConfig does not see it, and the
+	// configuration here holds the ignored values too, so only the state tells which
+	// of the two is new. A new never_expires = true next to an old end is no problem.
+	oldNever := state.NeverExpires.ValueBool() && state.ExpiresAt.IsNull()
+	if oldNever && plan.NeverExpires.ValueBool() && !plan.ExpiresAt.IsNull() && !plan.ExpiresAt.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root("never_expires"), "The link has an end and no end",
 			"The state has never_expires = true, and ignore_changes keeps it there next to the expires_at of the configuration. "+
 				"Take never_expires out of ignore_changes.")
