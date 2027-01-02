@@ -123,7 +123,7 @@ func (r *shareLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			"password_wo_version": schema.Int64Attribute{
 				Optional: true,
 				MarkdownDescription: "Number of the password. Raise it to use a new `password_wo`, which also opens a link that is `locked`. " +
-					"Without both, the link has no password.",
+					"When you take both out, the link has no password any more. A password that was set in the dashboard does not show here.",
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"expires_at": schema.StringAttribute{
@@ -133,8 +133,9 @@ func (r *shareLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					"Without it, a new link ends after 30 days. When you take it out, the link ends 30 days after that change.",
 			},
 			"never_expires": schema.BoolAttribute{
-				Optional:            true,
-				MarkdownDescription: "Set it to `true` for a link with no end. It cannot be used with `expires_at`.",
+				Optional: true,
+				MarkdownDescription: "Set it to `true` for a link with no end. It cannot be used with `expires_at`. " +
+					"When you take it out, the link ends 30 days after that change.",
 			},
 			"max_uses": schema.Int64Attribute{
 				Optional: true,
@@ -261,6 +262,11 @@ func (r *shareLinkResource) Read(ctx context.Context, req resource.ReadRequest, 
 	state.setComputed(link)
 	state.MaxUses = types.Int64PointerValue(link.MaxUses)
 	state.readEnd(link, &resp.Diagnostics)
+	// The link is open to everybody who has the address. Without its number the
+	// password is in the next plan again.
+	if !link.HasPassword {
+		state.PasswordWOVersion = types.Int64Null()
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	r.data.remember(ctx, resp.Private, &resp.Diagnostics)
 }
@@ -359,22 +365,22 @@ func (m *shareLinkModel) movesEnd(state *shareLinkModel) bool {
 // readEnd takes the end of the link over into the state, so that a change in the
 // dashboard shows in the plan. When the configuration says nothing about the end,
 // it is not for Terraform to keep, and only ends_at shows it.
+//
+// Each attribute shows a change only where the configuration has a value. To
+// move the end from one to the other would break ignore_changes on one of them.
 func (m *shareLinkModel) readEnd(link *client.ShareLink, diags *diag.Diagnostics) {
-	if m.NeverExpires.IsNull() && m.ExpiresAt.IsNull() {
-		return
+	if !m.NeverExpires.IsNull() {
+		m.NeverExpires = types.BoolValue(link.ExpiresAt == nil)
 	}
-	if link.ExpiresAt == nil {
-		m.NeverExpires, m.ExpiresAt = types.BoolValue(true), timetypes.NewRFC3339Null()
-		return
+	switch {
+	case m.ExpiresAt.IsNull():
+	case link.ExpiresAt == nil:
+		m.ExpiresAt = timetypes.NewRFC3339Null()
+	case !sameTime(m.ExpiresAt.ValueString(), *link.ExpiresAt):
+		end, more := timetypes.NewRFC3339Value(*link.ExpiresAt)
+		diags.Append(more...)
+		m.ExpiresAt = end
 	}
-	if m.NeverExpires.ValueBool() {
-		m.NeverExpires = types.BoolNull()
-	} else if m.ExpiresAt.IsNull() || sameTime(m.ExpiresAt.ValueString(), *link.ExpiresAt) {
-		return
-	}
-	end, more := timetypes.NewRFC3339Value(*link.ExpiresAt)
-	diags.Append(more...)
-	m.ExpiresAt = end
 }
 
 // sameTime compares two RFC 3339 times as the API stores them: the zone does not

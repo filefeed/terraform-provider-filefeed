@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // The keys that the stand-in accepts.
@@ -500,7 +501,7 @@ func changeLink(link, body map[string]any) *httpError {
 		return &httpError{409, "This link is revoked and can not be changed. Create a new one", ""}
 	}
 	password, sendsPassword := body["password"]
-	if text, isText := password.(string); isText && len(text) < 8 {
+	if text, isText := password.(string); isText && utf8.RuneCountInString(text) < 8 {
 		return &httpError{400, []string{"password must be longer than or equal to 8 characters"}, ""}
 	}
 	limit, sendsLimit := body["maxUses"]

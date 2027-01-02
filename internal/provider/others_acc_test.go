@@ -301,7 +301,7 @@ func TestAccShareLink_drift(t *testing.T) {
 	var id string
 
 	// change is what the other person sends before the step. When the configuration
-	// says something about the end, the plan must name the end that they set.
+	// says something about the end, the plan must start from the end that they set.
 	step := func(change client.ShareLinkUpdate, body string, want plancheck.ResourceActionType, ends, maxUses string) resource.TestStep {
 		checks := action(name, want)
 		if change.ExpiresAt != nil && body != "" {
@@ -334,6 +334,10 @@ func TestAccShareLink_drift(t *testing.T) {
 	}
 	const none, create, update = plancheck.ResourceActionNoop, plancheck.ResourceActionCreate, plancheck.ResourceActionUpdate
 	written := fmt.Sprintf("  expires_at = %q\n  max_uses = 5\n", in10)
+	// The person writes down the end that was set in the dashboard. The state had no
+	// expires_at before, so the plan cannot start from one.
+	accept := step(end(in20), fmt.Sprintf("  expires_at = %q\n", in20), update, in20, "")
+	accept.ConfigPlanChecks = action(name, update)
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories(),
 		CheckDestroy:             b.destroyed(connection),
@@ -351,7 +355,7 @@ func TestAccShareLink_drift(t *testing.T) {
 			step(limit(nil), written, update, in10, "5"),
 			step(client.ShareLinkUpdate{}, "  never_expires = true\n", update, "", ""),
 			step(end(in20), "  never_expires = true\n", update, "", ""),
-			step(end(in20), fmt.Sprintf("  expires_at = %q\n", in20), update, in20, ""),
+			accept,
 		},
 	})
 }
@@ -374,13 +378,64 @@ func (c endBefore) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, 
 			continue
 		}
 		before, _ := change.Change.Before.(map[string]any)
-		got, _ := before["expires_at"].(string)
-		if never, _ := before["never_expires"].(bool); never != (want == "") || got != want && !sameTime(got, want) {
-			resp.Error = fmt.Errorf("the plan starts from expires_at %q and never_expires %v, want the end %q", got, never, want)
+		after, _ := change.Change.After.(map[string]any)
+		if never, written := after["never_expires"].(bool); written && before["never_expires"] != (want == "") {
+			resp.Error = fmt.Errorf("the plan starts from never_expires %v and goes to %v, want the end %q before", before["never_expires"], never, want)
+		}
+		if _, written := after["expires_at"].(string); written {
+			if got, _ := before["expires_at"].(string); got != want && !sameTime(got, want) {
+				resp.Error = fmt.Errorf("the plan starts from expires_at %q, want the end %q", got, want)
+			}
 		}
 		return
 	}
 	resp.Error = fmt.Errorf("%s is not in the plan", c.name)
+}
+
+// A person who ignores the changes of one attribute keeps what was set in the
+// dashboard, also when another attribute would name the new end.
+func TestAccShareLink_ignoreChanges(t *testing.T) {
+	t.Parallel()
+	b := newBackend(t)
+	connection := accName("link ignore")
+	base := login(t, connection)
+	in := func(days int) string {
+		return time.Now().Add(time.Duration(days) * 24 * time.Hour).UTC().Format(time.RFC3339)
+	}
+	in10, in20 := in(10), in(20)
+	cases := map[string]struct {
+		written string
+		ends    []string // what another person sets, one after the other
+	}{
+		"expires_at":    {fmt.Sprintf("expires_at = %q", in10), []string{in20, "", in10}},
+		"never_expires": {"never_expires = true", []string{in20, "", in10}},
+	}
+	for attributeName, test := range cases {
+		t.Run(attributeName, func(t *testing.T) {
+			const name = "filefeed_share_link.test"
+			var id string
+			config := b.config(base + fmt.Sprintf("resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n  %s\n  lifecycle {\n    ignore_changes = [%s]\n  }\n}\n",
+				test.written, attributeName))
+			steps := []resource.TestStep{{Config: config, Check: attribute(name, "id", &id)}}
+			for _, end := range test.ends {
+				steps = append(steps, resource.TestStep{
+					PreConfig: func() {
+						var value any
+						if end != "" {
+							value = end
+						}
+						if _, err := b.api.UpdateShareLink(t.Context(), id, client.ShareLinkUpdate{ExpiresAt: client.JSONValue(value)}); err != nil {
+							t.Fatal(err)
+						}
+					},
+					Config:           config,
+					ConfigPlanChecks: action(name, plancheck.ResourceActionNoop),
+					Check:            func(*terraform.State) error { return b.linkIs(id, end, "") },
+				})
+			}
+			resource.Test(t, resource.TestCase{ProtoV6ProviderFactories: factories(), Steps: steps})
+		})
+	}
 }
 
 // A link that has expired, is used up or is locked works again after a change, with the
@@ -440,7 +495,7 @@ func TestAccShareLink_password(t *testing.T) {
 	connection := accName("link password")
 	base := login(t, connection)
 	const name, first, second = "filefeed_share_link.test", "link-Password-1", "link-Password-2"
-	var url string
+	var id, url string
 	config := func(password string) string {
 		return b.config(base + "resource \"filefeed_share_link\" \"test\" {\n  connection_id = filefeed_connection.test.id\n  type = \"share\"\n" + password + "}\n")
 	}
@@ -461,11 +516,20 @@ func TestAccShareLink_password(t *testing.T) {
 		ProtoV6ProviderFactories: factories(),
 		CheckDestroy:             b.destroyed(connection),
 		Steps: []resource.TestStep{
-			{Config: written(first, 1), Check: resource.ComposeTestCheckFunc(notInState(first), attribute(name, "url", &url), opens(first))},
+			{Config: written(first, 1), Check: resource.ComposeTestCheckFunc(notInState(first), attribute(name, "id", &id), attribute(name, "url", &url), opens(first))},
 			{Config: written(second, 1), ConfigPlanChecks: action(name, plancheck.ResourceActionNoop), Check: opens(first)},
 			{Config: written(second, 2), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: resource.ComposeTestCheckFunc(notInState(second), opens(second))},
 			{Config: config(""), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: opens("")},
 			{Config: written(first, 3), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: opens(first)},
+			{
+				// Another person takes the password away. The plan sets it again.
+				PreConfig: func() {
+					if _, err := b.api.UpdateShareLink(t.Context(), id, client.ShareLinkUpdate{Password: client.JSONValue(nil)}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: written(first, 3), ConfigPlanChecks: action(name, plancheck.ResourceActionUpdate), Check: opens(first),
+			},
 		},
 	})
 	if b.standin != nil {
@@ -476,7 +540,7 @@ func TestAccShareLink_password(t *testing.T) {
 			}
 			sent = append(sent, call.Body["password"])
 		}
-		if want := []any{first, second, nil, first}; !slices.Equal(sent, want) {
+		if want := []any{first, second, nil, first, nil, first}; !slices.Equal(sent, want) {
 			t.Errorf("got the passwords %v, want %v", sent, want)
 		}
 	}

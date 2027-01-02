@@ -22,6 +22,7 @@ type ShareLink struct {
 	Name             *string `json:"name"`
 	URL              *string `json:"url"`
 	ExpiresAt        *string `json:"expiresAt"`
+	HasPassword      bool    `json:"hasPassword"`
 	MaxUses          *int64  `json:"maxUses"`
 	MaxFileSizeBytes *int64  `json:"maxFileSizeBytes"`
 	Status           string  `json:"status"`
