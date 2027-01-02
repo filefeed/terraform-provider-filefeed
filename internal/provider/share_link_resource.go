@@ -196,6 +196,14 @@ func (r *shareLinkResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// ValidateConfig cannot see this: ignore_changes keeps a value of the state
+	// that the configuration does not have.
+	if plan.NeverExpires.ValueBool() && !plan.ExpiresAt.IsNull() && !plan.ExpiresAt.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("never_expires"), "The link has an end and no end",
+			"The state has never_expires = true, and ignore_changes keeps it there next to the expires_at of the configuration. "+
+				"Take never_expires out of ignore_changes.")
+		return
+	}
 	movesEnd := plan.movesEnd(&state)
 	if movesEnd {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ends_at"), types.StringUnknown())...)

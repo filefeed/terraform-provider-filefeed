@@ -7,7 +7,7 @@
 
 A higher `password_wo_version` or another `max_uses` gives no new `url` any more, and the uses so far still count. For a new link, run `terraform apply -replace=filefeed_share_link.NAME`.
 
-Before you upgrade, write what somebody changed in the dashboard into the configuration. The next apply takes it back otherwise.
+After you upgrade, run `terraform plan` first. It now shows what somebody changed in the dashboard, and the apply takes that back. To keep it, write it into the configuration. Do that after the upgrade: with 0.1.0 the same change makes a new link.
 
 ## 0.1.0
 

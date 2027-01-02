@@ -433,6 +433,18 @@ func TestAccShareLink_ignoreChanges(t *testing.T) {
 					Check:            func(*terraform.State) error { return b.linkIs(id, end, "") },
 				})
 			}
+			if attributeName == "never_expires" {
+				// The state keeps never_expires = true, so this end would never be set.
+				steps = append(steps, resource.TestStep{
+					PreConfig: func() {
+						if _, err := b.api.UpdateShareLink(t.Context(), id, client.ShareLinkUpdate{ExpiresAt: client.JSONValue(nil)}); err != nil {
+							t.Fatal(err)
+						}
+					},
+					Config:      strings.ReplaceAll(config, test.written, fmt.Sprintf("expires_at = %q", in10)),
+					ExpectError: match(`an\s+end\s+and\s+no\s+end`),
+				})
+			}
 			resource.Test(t, resource.TestCase{ProtoV6ProviderFactories: factories(), Steps: steps})
 		})
 	}
